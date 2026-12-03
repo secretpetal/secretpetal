@@ -25,7 +25,8 @@ import {
   getCategories,
   getSubcategories,
   getSiteSettings,
-  subscribeToStoreChanges
+  subscribeToStoreChanges,
+  subscribeToBroadcastUpdate
 } from '@/lib/db';
 import BraSizeCalculatorModal from './BraSizeCalculatorModal';
 
@@ -70,26 +71,20 @@ export default function Header({ onMobileMenuToggle }: HeaderProps) {
     const unsubSettings = subscribeToStoreChanges('site_settings', loadSettings);
     const unsubCategories = subscribeToStoreChanges('categories', loadCategories);
     const unsubSubcategories = subscribeToStoreChanges('subcategories', loadCategories);
+    const unsubBroadcastCats = subscribeToBroadcastUpdate('sp_categories_updated', loadCategories);
+    const unsubBroadcastSettings = subscribeToBroadcastUpdate('sp_settings_updated', loadSettings);
 
     if (typeof window !== 'undefined') {
-      const handleStorage = (e: StorageEvent) => {
-        if (e.key === '__trigger_sp_categories_updated' || e.key === 'sp_cached_categories' || e.key === 'sp_cached_subcategories') {
-          loadCategories();
-        }
-        if (e.key === '__trigger_sp_settings_updated' || e.key === 'sp_cached_settings') {
-          loadSettings();
-        }
-      };
       window.addEventListener('sp_categories_updated', loadCategories);
       window.addEventListener('sp_settings_updated', loadSettings);
-      window.addEventListener('storage', handleStorage);
       return () => {
         unsubSettings();
         unsubCategories();
         unsubSubcategories();
+        unsubBroadcastCats();
+        unsubBroadcastSettings();
         window.removeEventListener('sp_categories_updated', loadCategories);
         window.removeEventListener('sp_settings_updated', loadSettings);
-        window.removeEventListener('storage', handleStorage);
       };
     }
 
@@ -97,6 +92,8 @@ export default function Header({ onMobileMenuToggle }: HeaderProps) {
       unsubSettings();
       unsubCategories();
       unsubSubcategories();
+      unsubBroadcastCats();
+      unsubBroadcastSettings();
     };
   }, []);
 

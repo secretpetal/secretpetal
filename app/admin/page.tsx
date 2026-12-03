@@ -70,6 +70,7 @@ import {
   getSiteSettings,
   saveSiteSettings,
   uploadMedia,
+  subscribeToBroadcastUpdate,
   DEFAULT_PRODUCTS,
   DEFAULT_CATEGORIES,
   DEFAULT_SUBCATEGORIES,
@@ -130,9 +131,11 @@ export default function AdminPage() {
 
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
   const [editingCategory, setEditingCategory] = useState<Partial<Category> | null>(null);
+  const [isSavingCategory, setIsSavingCategory] = useState(false);
 
   const [isSubcategoryModalOpen, setIsSubcategoryModalOpen] = useState(false);
   const [editingSubcategory, setEditingSubcategory] = useState<Partial<Subcategory> | null>(null);
+  const [isSavingSubcategory, setIsSavingSubcategory] = useState(false);
 
   const [isBannerModalOpen, setIsBannerModalOpen] = useState(false);
   const [editingBanner, setEditingBanner] = useState<Partial<Banner> | null>(null);
@@ -147,6 +150,8 @@ export default function AdminPage() {
   const [isSavingOrder, setIsSavingOrder] = useState(false);
 
   const [isSavingSettings, setIsSavingSettings] = useState(false);
+  const [uploadingMediaCount, setUploadingMediaCount] = useState(0);
+  const isUploadingMedia = uploadingMediaCount > 0;
 
   const [selectedProofUrl, setSelectedProofUrl] = useState<string | null>(null);
   const [printInvoiceOrder, setPrintInvoiceOrder] = useState<Order | null>(null);
@@ -156,7 +161,7 @@ export default function AdminPage() {
     isOpen: boolean;
     title: string;
     message: string;
-    onConfirm: () => void;
+    onConfirm: () => void | Promise<void>;
   }>({ isOpen: false, title: '', message: '', onConfirm: () => {} });
 
   // Auto-Sync 30s status
@@ -209,12 +214,16 @@ export default function AdminPage() {
       loadAllData();
       // Real-time custom event listeners for instant multi-tab sync
       const handleStoreUpdate = () => loadAllData(true);
-      window.addEventListener('sp_products_updated', handleStoreUpdate);
-      window.addEventListener('sp_categories_updated', handleStoreUpdate);
-      window.addEventListener('sp_orders_updated', handleStoreUpdate);
-      window.addEventListener('sp_banners_updated', handleStoreUpdate);
-      window.addEventListener('sp_coupons_updated', handleStoreUpdate);
-      window.addEventListener('sp_settings_updated', handleStoreUpdate);
+      const events = [
+        'sp_products_updated',
+        'sp_categories_updated',
+        'sp_orders_updated',
+        'sp_banners_updated',
+        'sp_coupons_updated',
+        'sp_settings_updated',
+      ];
+      events.forEach((ev) => window.addEventListener(ev, handleStoreUpdate));
+      const broadcastUnsubs = events.map((ev) => subscribeToBroadcastUpdate(ev, handleStoreUpdate));
 
       // 30-Second Silent Auto-Sync
       const interval = setInterval(() => {
@@ -222,12 +231,8 @@ export default function AdminPage() {
       }, 30000);
 
       return () => {
-        window.removeEventListener('sp_products_updated', handleStoreUpdate);
-        window.removeEventListener('sp_categories_updated', handleStoreUpdate);
-        window.removeEventListener('sp_orders_updated', handleStoreUpdate);
-        window.removeEventListener('sp_banners_updated', handleStoreUpdate);
-        window.removeEventListener('sp_coupons_updated', handleStoreUpdate);
-        window.removeEventListener('sp_settings_updated', handleStoreUpdate);
+        events.forEach((ev) => window.removeEventListener(ev, handleStoreUpdate));
+        broadcastUnsubs.forEach((unsub) => unsub());
         clearInterval(interval);
       };
     }
@@ -297,8 +302,8 @@ export default function AdminPage() {
       p.subcategory_id || '',
       p.thumbnail_url,
       `"${(p.gallery_urls || []).join(';')}"`,
-      `"${(p.sizes || []).join(';')}"`,
-      `"${(p.colors || []).join(';')}"`,
+      `"${normalizeVariationOptions(p.sizes).map(s => s.price > 0 ? `${s.name} (+Rs.${s.price})` : s.name).join(';')}"`,
+      `"${normalizeVariationOptions(p.colors).map(c => c.price > 0 ? `${c.name} (+Rs.${c.price})` : c.name).join(';')}"`,
       p.is_featured ? 'Yes' : 'No',
       p.is_flash_deal ? 'Yes' : 'No'
     ]);
@@ -403,7 +408,10 @@ export default function AdminPage() {
 
   const handleSaveProductSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSavingProduct || !editingProduct) return;
+    if (isSavingProduct || isUploadingMedia || !editingProduct) {
+      if (isUploadingMedia) triggerToast('Please wait for image upload to finish...');
+      return;
+    }
     setIsSavingProduct(true);
     try {
       const validSizes = productHasSizes ? productSizesList.filter(s => s.name.trim().length > 0) : [];
@@ -915,7 +923,11 @@ export default function AdminPage() {
                                   title: 'Delete Product',
                                   message: `Are you sure you want to permanently delete "${p.title}"?`,
                                   onConfirm: async () => {
-                                    await deleteProduct(p.id);
+                                    const ok = await deleteProduct(p.id);
+                                    if (!ok) {
+                                      triggerToast('Failed to delete product from database');
+                                      return;
+                                    }
                                     await loadAllData();
                                     triggerToast('Product deleted successfully');
                                   }
@@ -998,7 +1010,11 @@ export default function AdminPage() {
                             type="checkbox"
                             checked={cat.show_in_top_categories !== false}
                             onChange={async (e) => {
-                              await saveCategory({ ...cat, show_in_top_categories: e.target.checked });
+                              const res = await saveCategory({ ...cat, show_in_top_categories: e.target.checked });
+                              if (res.error) {
+                                triggerToast('Failed to update category: ' + (res.error.message || 'Database error'));
+                                return;
+                              }
                               await loadAllData();
                               triggerToast(`Updated top categories display for ${cat.name}`);
                             }}
@@ -1011,7 +1027,11 @@ export default function AdminPage() {
                             type="checkbox"
                             checked={cat.show_in_header !== false}
                             onChange={async (e) => {
-                              await saveCategory({ ...cat, show_in_header: e.target.checked });
+                              const res = await saveCategory({ ...cat, show_in_header: e.target.checked });
+                              if (res.error) {
+                                triggerToast('Failed to update category: ' + (res.error.message || 'Database error'));
+                                return;
+                              }
                               await loadAllData();
                               triggerToast(`Updated header display for ${cat.name}`);
                             }}
@@ -1043,7 +1063,11 @@ export default function AdminPage() {
                                       title: 'Delete Subcategory',
                                       message: `Delete subcategory "${sub.name}"?`,
                                       onConfirm: async () => {
-                                        await deleteSubcategory(sub.id);
+                                        const ok = await deleteSubcategory(sub.id);
+                                        if (!ok) {
+                                          triggerToast('Failed to delete subcategory from database');
+                                          return;
+                                        }
                                         await loadAllData();
                                         triggerToast('Subcategory removed');
                                       }
@@ -1092,7 +1116,11 @@ export default function AdminPage() {
                               title: 'Delete Category',
                               message: `Delete category "${cat.name}" and its subcategories?`,
                               onConfirm: async () => {
-                                await deleteCategory(cat.id);
+                                const ok = await deleteCategory(cat.id);
+                                if (!ok) {
+                                  triggerToast('Failed to delete category from database');
+                                  return;
+                                }
                                 await loadAllData();
                                 triggerToast('Category permanently removed');
                               }
@@ -1244,7 +1272,11 @@ export default function AdminPage() {
                                   title: 'Delete Order Record',
                                   message: `Permanently delete order ${ord.order_number} for customer "${ord.customer_name}"?`,
                                   onConfirm: async () => {
-                                    await deleteOrder(ord.id);
+                                    const ok = await deleteOrder(ord.id);
+                                    if (!ok) {
+                                      triggerToast('Failed to delete order from database');
+                                      return;
+                                    }
                                     await loadAllData();
                                     triggerToast(`Order ${ord.order_number} deleted`);
                                   }
@@ -1348,7 +1380,11 @@ export default function AdminPage() {
                             title: 'Delete Banner',
                             message: `Permanently delete this banner?`,
                             onConfirm: async () => {
-                              await deleteBanner(ban.id);
+                              const ok = await deleteBanner(ban.id);
+                              if (!ok) {
+                                triggerToast('Failed to delete banner from database');
+                                return;
+                              }
                               await loadAllData();
                               triggerToast('Banner deleted');
                             }
@@ -1668,7 +1704,11 @@ export default function AdminPage() {
                           <button
                             type="button"
                             onClick={async () => {
-                              await saveCoupon({ ...c, is_active: !c.is_active });
+                              const res = await saveCoupon({ ...c, is_active: !c.is_active });
+                              if (res.error) {
+                                triggerToast('Failed to update coupon: ' + (res.error.message || 'Database error'));
+                                return;
+                              }
                               await loadAllData();
                               triggerToast(`Coupon ${c.code} is now ${!c.is_active ? 'Active' : 'Disabled'}`);
                             }}
@@ -1699,7 +1739,11 @@ export default function AdminPage() {
                                 title: 'Delete Coupon',
                                 message: `Are you sure you want to delete coupon code "${c.code}"?`,
                                 onConfirm: async () => {
-                                  await deleteCoupon(c.id);
+                                  const ok = await deleteCoupon(c.id);
+                                  if (!ok) {
+                                    triggerToast('Failed to delete coupon from database');
+                                    return;
+                                  }
                                   await loadAllData();
                                   triggerToast('Coupon deleted');
                                 }
@@ -1929,8 +1973,8 @@ export default function AdminPage() {
                   <input
                     type="number"
                     min="0"
-                    value={editingProduct.stock || 0}
-                    onChange={(e) => setEditingProduct({ ...editingProduct, stock: parseInt(e.target.value) || 0 })}
+                    value={editingProduct.stock ?? ''}
+                    onChange={(e) => setEditingProduct({ ...editingProduct, stock: e.target.value === '' ? 0 : Math.max(0, parseInt(e.target.value) || 0) })}
                     required
                     className="w-full px-3 py-2 border rounded-lg text-xs"
                   />
@@ -1944,8 +1988,8 @@ export default function AdminPage() {
                     type="number"
                     min="1"
                     placeholder="2500"
-                    value={editingProduct.price || 0}
-                    onChange={(e) => setEditingProduct({ ...editingProduct, price: parseFloat(e.target.value) || 0 })}
+                    value={editingProduct.price ?? ''}
+                    onChange={(e) => setEditingProduct({ ...editingProduct, price: e.target.value === '' ? 0 : Math.max(0, parseFloat(e.target.value) || 0) })}
                     required
                     className="w-full px-3 py-2 border rounded-lg text-xs"
                   />
@@ -1956,8 +2000,8 @@ export default function AdminPage() {
                     type="number"
                     min="0"
                     placeholder="1850 (Leave blank if no sale)"
-                    value={editingProduct.sale_price || ''}
-                    onChange={(e) => setEditingProduct({ ...editingProduct, sale_price: parseFloat(e.target.value) || undefined })}
+                    value={editingProduct.sale_price ?? ''}
+                    onChange={(e) => setEditingProduct({ ...editingProduct, sale_price: e.target.value === '' ? undefined : Math.max(0, parseFloat(e.target.value) || 0) })}
                     className="w-full px-3 py-2 border rounded-lg text-xs"
                   />
                 </div>
@@ -1996,15 +2040,29 @@ export default function AdminPage() {
 
               {/* Main Featured Thumbnail Image */}
               <div className="p-3 bg-blush-50/50 rounded-xl border border-rose-100">
-                <label className="block font-semibold mb-1">Main Featured Thumbnail Image</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block font-semibold">Main Featured Thumbnail Image</label>
+                  {isUploadingMedia && (
+                    <span className="text-[11px] text-burgundy font-semibold inline-flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" /> Uploading...
+                    </span>
+                  )}
+                </div>
                 <input
                   type="file"
                   accept="image/*"
                   onChange={async (e) => {
-                    if (e.target.files && e.target.files[0]) {
-                      const url = await uploadMedia(e.target.files[0], 'products');
-                      setEditingProduct({ ...editingProduct, thumbnail_url: url });
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    setUploadingMediaCount(c => c + 1);
+                    try {
+                      const url = await uploadMedia(file, 'products');
+                      setEditingProduct(prev => prev ? { ...prev, thumbnail_url: url } : prev);
                       triggerToast('Main thumbnail uploaded & WebP compressed');
+                    } catch (err: any) {
+                      triggerToast('Thumbnail upload failed: ' + (err?.message || 'Try another image'));
+                    } finally {
+                      setUploadingMediaCount(c => Math.max(0, c - 1));
                     }
                   }}
                   className="w-full text-xs text-gray-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-burgundy file:text-white"
@@ -2026,19 +2084,24 @@ export default function AdminPage() {
                   accept="image/*"
                   multiple
                   onChange={async (e) => {
-                    if (e.target.files && e.target.files.length > 0) {
-                      const fileArray = Array.from(e.target.files);
+                    if (!e.target.files || e.target.files.length === 0) return;
+                    const fileArray = Array.from(e.target.files);
+                    setUploadingMediaCount(c => c + 1);
+                    try {
                       const uploadedUrls: string[] = [];
                       for (const file of fileArray) {
                         const url = await uploadMedia(file, 'products/gallery');
                         uploadedUrls.push(url);
                       }
-                      const existingGallery = editingProduct.gallery_urls || [];
-                      setEditingProduct({
-                        ...editingProduct,
-                        gallery_urls: [...existingGallery, ...uploadedUrls]
-                      });
+                      setEditingProduct(prev => prev ? {
+                        ...prev,
+                        gallery_urls: [...(prev.gallery_urls || []), ...uploadedUrls]
+                      } : prev);
                       triggerToast(`Uploaded ${uploadedUrls.length} gallery image(s)`);
+                    } catch (err: any) {
+                      triggerToast('Gallery upload failed: ' + (err?.message || 'Try another image'));
+                    } finally {
+                      setUploadingMediaCount(c => Math.max(0, c - 1));
                     }
                   }}
                   className="w-full text-xs text-gray-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-burgundy file:text-white"
@@ -2351,15 +2414,21 @@ export default function AdminPage() {
                 </button>
                 <button
                   type="submit"
-                  disabled={isSavingProduct}
+                  disabled={isSavingProduct || isUploadingMedia}
                   className={`px-5 py-2 text-white font-bold rounded-lg flex items-center gap-2 shadow-xs transition-all ${
-                    isSavingProduct
+                    isSavingProduct || isUploadingMedia
                       ? 'bg-burgundy/60 cursor-not-allowed'
                       : 'bg-burgundy hover:bg-burgundy-900 active:scale-[0.98]'
                   }`}
                 >
-                  {isSavingProduct && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <span>{isSavingProduct ? 'Saving Product...' : 'Save Product'}</span>
+                  {(isSavingProduct || isUploadingMedia) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>
+                    {isUploadingMedia
+                      ? 'Uploading Image...'
+                      : isSavingProduct
+                        ? 'Saving Product...'
+                        : 'Save Product'}
+                  </span>
                 </button>
               </div>
             </form>
@@ -2377,10 +2446,22 @@ export default function AdminPage() {
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                await saveCategory(editingCategory);
-                await loadAllData();
-                setIsCategoryModalOpen(false);
-                triggerToast('Category saved');
+                if (isSavingCategory || isUploadingMedia) return;
+                setIsSavingCategory(true);
+                try {
+                  const res = await saveCategory(editingCategory);
+                  if (res.error) {
+                    triggerToast('Failed to save category: ' + (res.error.message || 'Database error'));
+                    return;
+                  }
+                  await loadAllData();
+                  setIsCategoryModalOpen(false);
+                  triggerToast('Category saved successfully');
+                } catch (err: any) {
+                  triggerToast('Failed to save category: ' + (err?.message || 'Error'));
+                } finally {
+                  setIsSavingCategory(false);
+                }
               }}
               className="space-y-3 text-xs"
             >
@@ -2405,10 +2486,17 @@ export default function AdminPage() {
                   type="file"
                   accept="image/*"
                   onChange={async (e) => {
-                    if (e.target.files && e.target.files[0]) {
-                      const url = await uploadMedia(e.target.files[0], 'categories');
-                      setEditingCategory({ ...editingCategory, image_url: url });
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    setUploadingMediaCount(c => c + 1);
+                    try {
+                      const url = await uploadMedia(file, 'categories');
+                      setEditingCategory(prev => prev ? { ...prev, image_url: url } : prev);
                       triggerToast('Category image uploaded');
+                    } catch (err: any) {
+                      triggerToast('Image upload failed: ' + (err?.message || 'Try another image'));
+                    } finally {
+                      setUploadingMediaCount(c => Math.max(0, c - 1));
                     }
                   }}
                   className="w-full text-xs text-gray-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-burgundy file:text-white"
@@ -2444,7 +2532,14 @@ export default function AdminPage() {
 
               <div className="pt-4 border-t flex justify-end gap-2">
                 <button type="button" onClick={() => setIsCategoryModalOpen(false)} className="px-3 py-1.5 border rounded-lg">Cancel</button>
-                <button type="submit" className="px-4 py-1.5 bg-burgundy text-white font-bold rounded-lg">Save</button>
+                <button
+                  type="submit"
+                  disabled={isSavingCategory || isUploadingMedia}
+                  className="px-4 py-1.5 bg-burgundy text-white font-bold rounded-lg flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {(isSavingCategory || isUploadingMedia) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{isUploadingMedia ? 'Uploading...' : isSavingCategory ? 'Saving...' : 'Save'}</span>
+                </button>
               </div>
             </form>
           </div>
@@ -2461,10 +2556,22 @@ export default function AdminPage() {
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                await saveSubcategory(editingSubcategory);
-                await loadAllData();
-                setIsSubcategoryModalOpen(false);
-                triggerToast('Subcategory saved');
+                if (isSavingSubcategory) return;
+                setIsSavingSubcategory(true);
+                try {
+                  const res = await saveSubcategory(editingSubcategory);
+                  if (res.error) {
+                    triggerToast('Failed to save subcategory: ' + (res.error.message || 'Database error'));
+                    return;
+                  }
+                  await loadAllData();
+                  setIsSubcategoryModalOpen(false);
+                  triggerToast('Subcategory saved successfully');
+                } catch (err: any) {
+                  triggerToast('Failed to save subcategory: ' + (err?.message || 'Error'));
+                } finally {
+                  setIsSavingSubcategory(false);
+                }
               }}
               className="space-y-3 text-xs"
             >
@@ -2499,7 +2606,14 @@ export default function AdminPage() {
 
               <div className="pt-4 border-t flex justify-end gap-2">
                 <button type="button" onClick={() => setIsSubcategoryModalOpen(false)} className="px-3 py-1.5 border rounded-lg">Cancel</button>
-                <button type="submit" className="px-4 py-1.5 bg-burgundy text-white font-bold rounded-lg">Save Sub</button>
+                <button
+                  type="submit"
+                  disabled={isSavingSubcategory}
+                  className="px-4 py-1.5 bg-burgundy text-white font-bold rounded-lg flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {isSavingSubcategory && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{isSavingSubcategory ? 'Saving...' : 'Save Sub'}</span>
+                </button>
               </div>
             </form>
           </div>
@@ -2518,15 +2632,19 @@ export default function AdminPage() {
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                if (isSavingBanner) return;
+                if (isSavingBanner || isUploadingMedia) return;
                 setIsSavingBanner(true);
                 try {
-                  await saveBanner(editingBanner);
+                  const res = await saveBanner(editingBanner);
+                  if (res.error) {
+                    triggerToast('Failed to save banner: ' + (res.error.message || 'Database error'));
+                    return;
+                  }
                   await loadAllData();
                   setIsBannerModalOpen(false);
                   triggerToast('Banner updated successfully in database');
                 } catch (err: any) {
-                  triggerToast('Failed to save banner');
+                  triggerToast('Failed to save banner: ' + (err?.message || 'Error'));
                 } finally {
                   setIsSavingBanner(false);
                 }
@@ -2549,10 +2667,17 @@ export default function AdminPage() {
                   type="file"
                   accept="image/*"
                   onChange={async (e) => {
-                    if (e.target.files && e.target.files[0]) {
-                      const url = await uploadMedia(e.target.files[0], 'banners');
-                      setEditingBanner({ ...editingBanner, image_url: url });
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    setUploadingMediaCount(c => c + 1);
+                    try {
+                      const url = await uploadMedia(file, 'banners');
+                      setEditingBanner(prev => prev ? { ...prev, image_url: url } : prev);
                       triggerToast('Desktop banner uploaded');
+                    } catch (err: any) {
+                      triggerToast('Desktop banner upload failed: ' + (err?.message || 'Try another image'));
+                    } finally {
+                      setUploadingMediaCount(c => Math.max(0, c - 1));
                     }
                   }}
                   className="w-full text-xs text-gray-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-burgundy file:text-white"
@@ -2570,10 +2695,17 @@ export default function AdminPage() {
                   type="file"
                   accept="image/*"
                   onChange={async (e) => {
-                    if (e.target.files && e.target.files[0]) {
-                      const url = await uploadMedia(e.target.files[0], 'banners');
-                      setEditingBanner({ ...editingBanner, mobile_image_url: url });
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    setUploadingMediaCount(c => c + 1);
+                    try {
+                      const url = await uploadMedia(file, 'banners');
+                      setEditingBanner(prev => prev ? { ...prev, mobile_image_url: url } : prev);
                       triggerToast('Mobile banner uploaded');
+                    } catch (err: any) {
+                      triggerToast('Mobile banner upload failed: ' + (err?.message || 'Try another image'));
+                    } finally {
+                      setUploadingMediaCount(c => Math.max(0, c - 1));
                     }
                   }}
                   className="w-full text-xs text-gray-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-burgundy file:text-white"
@@ -2612,13 +2744,13 @@ export default function AdminPage() {
                 <button type="button" onClick={() => setIsBannerModalOpen(false)} className="px-3 py-1.5 border rounded-lg">Cancel</button>
                 <button
                   type="submit"
-                  disabled={isSavingBanner}
+                  disabled={isSavingBanner || isUploadingMedia}
                   className="px-4 py-1.5 bg-burgundy text-white font-bold rounded-lg flex items-center gap-1.5 disabled:opacity-50"
                 >
-                  {isSavingBanner ? (
+                  {(isSavingBanner || isUploadingMedia) ? (
                     <>
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Saving...</span>
+                      <span>{isUploadingMedia ? 'Uploading...' : 'Saving...'}</span>
                     </>
                   ) : (
                     <span>Save Banner</span>
@@ -2643,12 +2775,16 @@ export default function AdminPage() {
                 if (isSavingCoupon) return;
                 setIsSavingCoupon(true);
                 try {
-                  await saveCoupon(editingCoupon);
+                  const res = await saveCoupon(editingCoupon);
+                  if (res.error) {
+                    triggerToast('Failed to save coupon: ' + (res.error.message || 'Database error'));
+                    return;
+                  }
                   await loadAllData();
                   setIsCouponModalOpen(false);
                   triggerToast('Coupon saved successfully to database');
                 } catch (err: any) {
-                  triggerToast('Failed to save coupon');
+                  triggerToast('Failed to save coupon: ' + (err?.message || 'Error'));
                 } finally {
                   setIsSavingCoupon(false);
                 }

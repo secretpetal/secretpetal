@@ -4,13 +4,65 @@ import { Product, Category, Subcategory, Banner, Order, SiteSettings, Coupon, Ca
 // ==========================================
 // 1. EVENT NOTIFICATIONS & CROSS-TAB SYNC
 // ==========================================
+const SYNC_CHANNEL_NAME = 'secretpetal_sync';
+let syncChannel: BroadcastChannel | null = null;
+
+function getSyncChannel(): BroadcastChannel | null {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return null;
+  if (!syncChannel) {
+    try {
+      syncChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+    } catch (_) {
+      return null;
+    }
+  }
+  return syncChannel;
+}
+
+// Clear any legacy bloated localStorage DB caches on browser startup
+if (typeof window !== 'undefined') {
+  try {
+    const legacyKeys = [
+      'sp_cached_products',
+      'sp_cached_categories',
+      'sp_cached_subcategories',
+      'sp_cached_banners',
+      'sp_cached_orders',
+      'sp_cached_coupons',
+      'sp_cached_settings',
+      '__trigger_sp_products_updated',
+      '__trigger_sp_categories_updated',
+      '__trigger_sp_orders_updated',
+      '__trigger_sp_banners_updated',
+      '__trigger_sp_coupons_updated',
+      '__trigger_sp_settings_updated',
+    ];
+    for (const key of legacyKeys) {
+      localStorage.removeItem(key);
+    }
+  } catch (_) {}
+}
+
 export function notifyUpdate(eventName: string) {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(eventName));
     try {
-      localStorage.setItem(`__trigger_${eventName}`, Date.now().toString());
-    } catch (e) {}
+      getSyncChannel()?.postMessage({ type: eventName, ts: Date.now() });
+    } catch (_) {}
   }
+}
+
+export function subscribeToBroadcastUpdate(eventName: string, callback: () => void) {
+  if (typeof window === 'undefined') return () => {};
+  const ch = getSyncChannel();
+  if (!ch) return () => {};
+  const handler = (ev: MessageEvent) => {
+    if (ev.data?.type === eventName) {
+      callback();
+    }
+  };
+  ch.addEventListener('message', handler);
+  return () => ch.removeEventListener('message', handler);
 }
 
 // Subscribe to Supabase Realtime Postgres Changes
@@ -397,8 +449,23 @@ const SETTINGS_FIELDS = 'id, store_name, tagline, announcement_text, helpline_ph
 const COUPON_FIELDS = 'id, code, discount_type, discount_value, min_spend, free_shipping, is_active, created_at';
 
 // ==========================================
-// 3. PRODUCTS CRUD (DUAL-TIER HYBRID PERSISTENCE)
+// 3. PRODUCTS CRUD (SUPABASE SOURCE OF TRUTH)
 // ==========================================
+function ensureUniqueSlug(
+  baseSlug: string,
+  items: Array<{ id: string; slug: string }>,
+  currentId: string
+): string {
+  const clean = (baseSlug || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '') || `item-${Date.now()}`;
+  let candidate = clean;
+  let counter = 2;
+  while (items.some((item) => item.slug === candidate && item.id !== currentId)) {
+    candidate = `${clean}-${counter}`;
+    counter++;
+  }
+  return candidate;
+}
+
 export async function getProducts(options?: {
   categoryId?: string;
   subcategoryId?: string;
@@ -411,7 +478,6 @@ export async function getProducts(options?: {
 }): Promise<Product[]> {
   let fullList: Product[] = [];
 
-  // Try fetching fresh products from Supabase
   try {
     let query = supabase
       .from('products')
@@ -426,31 +492,11 @@ export async function getProducts(options?: {
 
     if (!error && Array.isArray(data)) {
       fullList = data as Product[];
-      if (typeof window !== 'undefined' && !options?.includeInactive) {
-        localStorage.setItem('sp_cached_products', JSON.stringify(fullList));
-      }
-    }
-  } catch (e) {}
-
-  // Fallback to local storage or defaults if remote errored or was empty
-  if (fullList.length === 0) {
-    if (typeof window !== 'undefined') {
-      const cached = localStorage.getItem('sp_cached_products');
-      if (cached) {
-        try {
-          const parsed = JSON.parse(cached);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            fullList = parsed;
-          }
-        } catch (_) {}
-      }
-    }
-    if (fullList.length === 0) {
+    } else {
       fullList = DEFAULT_PRODUCTS;
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('sp_cached_products', JSON.stringify(fullList));
-      }
     }
+  } catch (e) {
+    fullList = DEFAULT_PRODUCTS;
   }
 
   // Ensure newest first
@@ -510,7 +556,8 @@ export async function saveProduct(product: Partial<Product>): Promise<{ data: Pr
   const existingList = await getProducts({ includeInactive: true });
   const id = product.id || `PROD-${Date.now()}`;
   const title = (product.title || 'Untitled Product').trim();
-  const slug = (product.slug || title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '')).trim();
+  const rawSlug = product.slug || title;
+  const slug = ensureUniqueSlug(rawSlug, existingList, id);
 
   const hasSizes = product.has_sizes ?? (product.sizes ? product.sizes.length > 0 : true);
   const hasColors = product.has_colors ?? (product.colors ? product.colors.length > 0 : true);
@@ -518,24 +565,31 @@ export async function saveProduct(product: Partial<Product>): Promise<{ data: Pr
   const categoryId = product.category_id && product.category_id.trim() ? product.category_id.trim() : null;
   const subcategoryId = product.subcategory_id && product.subcategory_id.trim() ? product.subcategory_id.trim() : null;
 
-  const completeProduct: Product = {
+  const hasValidSale =
+    product.sale_price !== undefined &&
+    product.sale_price !== null &&
+    (product.sale_price as any) !== '' &&
+    Number.isFinite(Number(product.sale_price)) &&
+    Number(product.sale_price) > 0;
+
+  const completeProduct: any = {
     id,
     title,
     slug,
-    sku: product.sku || `SP-PROD-${Math.floor(100 + Math.random() * 900)}`,
-    category_id: categoryId as any,
-    subcategory_id: subcategoryId as any,
-    price: Number(product.price) || 0,
-    sale_price: product.sale_price !== undefined && product.sale_price !== null && (product.sale_price as any) !== '' ? Number(product.sale_price) : undefined,
-    stock: product.stock !== undefined ? Number(product.stock) : 20,
+    sku: (product.sku || `SP-PROD-${Math.floor(100 + Math.random() * 900)}`).trim(),
+    category_id: categoryId,
+    subcategory_id: subcategoryId,
+    price: Math.max(0, Number(product.price) || 0),
+    sale_price: hasValidSale ? Number(product.sale_price) : null,
+    stock: product.stock !== undefined ? Math.max(0, Number(product.stock) || 0) : 20,
     thumbnail_url: product.thumbnail_url || '/images/products/c355ef86a15549c03989a4d67a7b406a.jpg.webp',
-    gallery_urls: product.gallery_urls || [],
+    gallery_urls: Array.isArray(product.gallery_urls) ? product.gallery_urls.filter(Boolean) : [],
     has_sizes: hasSizes,
     sizes: hasSizes ? (product.sizes || []) : [],
     has_colors: hasColors,
     colors: hasColors ? (product.colors || []) : [],
     description: product.description || '',
-    features: product.features || [],
+    features: Array.isArray(product.features) ? product.features : [],
     is_featured: product.is_featured ?? true,
     is_flash_deal: product.is_flash_deal ?? false,
     is_active: product.is_active ?? true,
@@ -543,65 +597,53 @@ export async function saveProduct(product: Partial<Product>): Promise<{ data: Pr
     updated_at: new Date().toISOString()
   };
 
-  // 1. Optimistic Local Persistence (Instant zero-loss guarantee)
-  const existingIdx = existingList.findIndex(p => p.id === id);
-  let updatedList: Product[];
-  if (existingIdx >= 0) {
-    updatedList = [...existingList];
-    updatedList[existingIdx] = completeProduct;
-  } else {
-    updatedList = [completeProduct, ...existingList];
-  }
-
-  if (typeof window !== 'undefined') {
-    localStorage.setItem('sp_cached_products', JSON.stringify(updatedList));
-  }
-  notifyUpdate('sp_products_updated');
-
-  // 2. Remote Database Sync
   try {
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('products')
       .upsert(completeProduct)
       .select(PRODUCT_FIELDS)
       .single();
 
+    // Auto-recover if concurrent slug collision (23505) occurred
+    if (error && error.code === '23505' && String(error.message || '').includes('slug')) {
+      completeProduct.slug = `${slug}-${Date.now().toString().slice(-4)}`;
+      const retry = await supabase
+        .from('products')
+        .upsert(completeProduct)
+        .select(PRODUCT_FIELDS)
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
+
     if (!error && data) {
+      notifyUpdate('sp_products_updated');
       return { data: data as Product, error: null };
     } else if (error) {
       console.error('Supabase saveProduct error:', error);
-      return { data: completeProduct, error };
+      return { data: completeProduct as Product, error };
     }
   } catch (err: any) {
     console.error('Supabase saveProduct exception:', err);
-    return { data: completeProduct, error: err };
+    return { data: completeProduct as Product, error: err };
   }
 
-  return { data: completeProduct, error: null };
+  return { data: completeProduct as Product, error: null };
 }
 
 export async function deleteProduct(id: string): Promise<boolean> {
-  // 1. Remote Database Delete first
   try {
-    await supabase.from('products').delete().eq('id', id);
-  } catch (e) {}
-
-  // 2. Update local storage cache
-  if (typeof window !== 'undefined') {
-    try {
-      const cached = localStorage.getItem('sp_cached_products');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
-          const updated = parsed.filter(p => p.id !== id);
-          localStorage.setItem('sp_cached_products', JSON.stringify(updated));
-        }
-      }
-    } catch (_) {}
+    const { error } = await supabase.from('products').delete().eq('id', id);
+    if (error) {
+      console.error('Supabase deleteProduct error:', error);
+      return false;
+    }
+    notifyUpdate('sp_products_updated');
+    return true;
+  } catch (e) {
+    console.error('Supabase deleteProduct exception:', e);
+    return false;
   }
-  notifyUpdate('sp_products_updated');
-
-  return true;
 }
 
 // ==========================================
@@ -614,31 +656,19 @@ export async function getCategories(): Promise<Category[]> {
       .select(CATEGORY_FIELDS)
       .order('display_order', { ascending: true });
 
-    if (!error && Array.isArray(data) && data.length > 0) {
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('sp_cached_categories', JSON.stringify(data));
-      }
+    if (!error && Array.isArray(data)) {
       return data as Category[];
     }
   } catch (e) {}
 
-  if (typeof window !== 'undefined') {
-    const cached = localStorage.getItem('sp_cached_categories');
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      } catch (_) {}
-    }
-  }
   return DEFAULT_CATEGORIES;
 }
 
-export async function saveCategory(category: Partial<Category>): Promise<Category> {
+export async function saveCategory(category: Partial<Category>): Promise<{ data: Category; error: any }> {
   const list = await getCategories();
   const id = category.id || `CAT-${Date.now()}`;
   const name = (category.name || 'Category').trim();
-  const slug = (category.slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '')).trim();
+  const slug = ensureUniqueSlug(category.slug || name, list, id);
 
   const item: Category = {
     id,
@@ -651,42 +681,39 @@ export async function saveCategory(category: Partial<Category>): Promise<Categor
     created_at: category.created_at || new Date().toISOString()
   };
 
-  const idx = list.findIndex(c => c.id === id);
-  const updated = idx >= 0 ? list.map(c => c.id === id ? item : c) : [...list, item];
-
   try {
-    const { error } = await supabase.from('categories').upsert(item);
-    if (error) console.error('Supabase saveCategory error:', error);
-  } catch (e) {}
-
-  if (typeof window !== 'undefined') {
-    localStorage.setItem('sp_cached_categories', JSON.stringify(updated));
+    let { data, error } = await supabase.from('categories').upsert(item).select(CATEGORY_FIELDS).single();
+    if (error && error.code === '23505' && String(error.message || '').includes('slug')) {
+      item.slug = `${slug}-${Date.now().toString().slice(-4)}`;
+      const retry = await supabase.from('categories').upsert(item).select(CATEGORY_FIELDS).single();
+      data = retry.data;
+      error = retry.error;
+    }
+    if (error) {
+      console.error('Supabase saveCategory error:', error);
+      return { data: item, error };
+    }
+    notifyUpdate('sp_categories_updated');
+    return { data: (data as Category) || item, error: null };
+  } catch (e: any) {
+    console.error('Supabase saveCategory exception:', e);
+    return { data: item, error: e };
   }
-  notifyUpdate('sp_categories_updated');
-
-  return item;
 }
 
 export async function deleteCategory(id: string): Promise<boolean> {
   try {
-    await supabase.from('categories').delete().eq('id', id);
-  } catch (e) {}
-
-  if (typeof window !== 'undefined') {
-    try {
-      const cached = localStorage.getItem('sp_cached_categories');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
-          const updated = parsed.filter(c => c.id !== id);
-          localStorage.setItem('sp_cached_categories', JSON.stringify(updated));
-        }
-      }
-    } catch (_) {}
+    const { error } = await supabase.from('categories').delete().eq('id', id);
+    if (error) {
+      console.error('Supabase deleteCategory error:', error);
+      return false;
+    }
+    notifyUpdate('sp_categories_updated');
+    return true;
+  } catch (e) {
+    console.error('Supabase deleteCategory exception:', e);
+    return false;
   }
-  notifyUpdate('sp_categories_updated');
-
-  return true;
 }
 
 export async function getSubcategories(categoryId?: string): Promise<Subcategory[]> {
@@ -699,29 +726,15 @@ export async function getSubcategories(categoryId?: string): Promise<Subcategory
 
     const { data, error } = await q;
     if (!error && Array.isArray(data)) {
-      if (typeof window !== 'undefined' && !categoryId) {
-        localStorage.setItem('sp_cached_subcategories', JSON.stringify(data));
-      }
       return data as Subcategory[];
     }
   } catch (e) {}
 
-  let list = DEFAULT_SUBCATEGORIES;
-  if (typeof window !== 'undefined') {
-    const cached = localStorage.getItem('sp_cached_subcategories');
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) list = parsed;
-      } catch (_) {}
-    }
-  }
-
-  if (categoryId) return list.filter(s => s.category_id === categoryId);
-  return list;
+  if (categoryId) return DEFAULT_SUBCATEGORIES.filter(s => s.category_id === categoryId);
+  return DEFAULT_SUBCATEGORIES;
 }
 
-export async function saveSubcategory(sub: Partial<Subcategory>): Promise<Subcategory> {
+export async function saveSubcategory(sub: Partial<Subcategory>): Promise<{ data: Subcategory; error: any }> {
   const list = await getSubcategories();
   const id = sub.id || `SUB-${Date.now()}`;
   const name = (sub.name || 'Subcategory').trim();
@@ -729,49 +742,44 @@ export async function saveSubcategory(sub: Partial<Subcategory>): Promise<Subcat
 
   const item: Subcategory = {
     id,
-    category_id: sub.category_id || '',
+    category_id: (sub.category_id || '').trim(),
     name,
     slug,
     display_order: sub.display_order || list.length + 1,
     created_at: sub.created_at || new Date().toISOString()
   };
 
-  const idx = list.findIndex(s => s.id === id);
-  const updated = idx >= 0 ? list.map(s => s.id === id ? item : s) : [...list, item];
+  if (!item.category_id) {
+    return { data: item, error: new Error('Parent category is required') };
+  }
 
   try {
-    const { error } = await supabase.from('subcategories').upsert(item);
-    if (error) console.error('Supabase saveSubcategory error:', error);
-  } catch (e) {}
-
-  if (typeof window !== 'undefined') {
-    localStorage.setItem('sp_cached_subcategories', JSON.stringify(updated));
+    const { data, error } = await supabase.from('subcategories').upsert(item).select(SUBCATEGORY_FIELDS).single();
+    if (error) {
+      console.error('Supabase saveSubcategory error:', error);
+      return { data: item, error };
+    }
+    notifyUpdate('sp_categories_updated');
+    return { data: (data as Subcategory) || item, error: null };
+  } catch (e: any) {
+    console.error('Supabase saveSubcategory exception:', e);
+    return { data: item, error: e };
   }
-  notifyUpdate('sp_categories_updated');
-
-  return item;
 }
 
 export async function deleteSubcategory(id: string): Promise<boolean> {
   try {
-    await supabase.from('subcategories').delete().eq('id', id);
-  } catch (e) {}
-
-  if (typeof window !== 'undefined') {
-    try {
-      const cached = localStorage.getItem('sp_cached_subcategories');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
-          const updated = parsed.filter(s => s.id !== id);
-          localStorage.setItem('sp_cached_subcategories', JSON.stringify(updated));
-        }
-      }
-    } catch (_) {}
+    const { error } = await supabase.from('subcategories').delete().eq('id', id);
+    if (error) {
+      console.error('Supabase deleteSubcategory error:', error);
+      return false;
+    }
+    notifyUpdate('sp_categories_updated');
+    return true;
+  } catch (e) {
+    console.error('Supabase deleteSubcategory exception:', e);
+    return false;
   }
-  notifyUpdate('sp_categories_updated');
-
-  return true;
 }
 
 // ==========================================
@@ -790,82 +798,57 @@ export async function getBanners(options?: { includeInactive?: boolean }): Promi
 
     const { data, error } = await query;
 
-    if (!error && Array.isArray(data) && data.length > 0) {
-      if (typeof window !== 'undefined' && !options?.includeInactive) {
-        localStorage.setItem('sp_cached_banners', JSON.stringify(data));
-      }
+    if (!error && Array.isArray(data)) {
       return data as Banner[];
     }
   } catch (e) {}
-
-  if (typeof window !== 'undefined') {
-    const cached = localStorage.getItem('sp_cached_banners');
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          if (options?.includeInactive) return parsed;
-          return parsed.filter(b => b.is_active);
-        }
-      } catch (_) {}
-    }
-  }
 
   if (options?.includeInactive) return DEFAULT_BANNERS;
   return DEFAULT_BANNERS.filter(b => b.is_active);
 }
 
-export async function saveBanner(banner: Partial<Banner>): Promise<Banner> {
+export async function saveBanner(banner: Partial<Banner>): Promise<{ data: Banner; error: any }> {
   const list = await getBanners({ includeInactive: true });
   const id = banner.id || `BAN-${Date.now()}`;
 
   const item: Banner = {
     id,
-    title: banner.title || 'Promotional Banner',
+    title: (banner.title || 'Promotional Banner').trim(),
     image_url: banner.image_url || '/images/banners/banner_butterfly_posture_desktop.webp',
     mobile_image_url: banner.mobile_image_url || banner.image_url || '/images/banners/banner_butterfly_posture_mobile.webp',
-    link_url: banner.link_url || '/shop',
+    link_url: (banner.link_url || '/shop').trim(),
     display_order: banner.display_order || (banner.id ? list.find(b => b.id === banner.id)?.display_order || 1 : list.length + 1),
     is_active: banner.is_active ?? true,
     created_at: banner.created_at || new Date().toISOString()
   };
 
-  const idx = list.findIndex(b => b.id === id);
-  const updated = idx >= 0 ? list.map(b => b.id === id ? item : b) : [...list, item];
-
-  if (typeof window !== 'undefined') {
-    localStorage.setItem('sp_cached_banners', JSON.stringify(updated));
-  }
-  notifyUpdate('sp_banners_updated');
-
   try {
-    const { error } = await supabase.from('banners').upsert(item);
-    if (error) console.error('Supabase saveBanner error:', error);
-  } catch (e) {}
-
-  return item;
+    const { data, error } = await supabase.from('banners').upsert(item).select(BANNER_FIELDS).single();
+    if (error) {
+      console.error('Supabase saveBanner error:', error);
+      return { data: item, error };
+    }
+    notifyUpdate('sp_banners_updated');
+    return { data: (data as Banner) || item, error: null };
+  } catch (e: any) {
+    console.error('Supabase saveBanner exception:', e);
+    return { data: item, error: e };
+  }
 }
 
 export async function deleteBanner(id: string): Promise<boolean> {
   try {
-    await supabase.from('banners').delete().eq('id', id);
-  } catch (e) {}
-
-  if (typeof window !== 'undefined') {
-    try {
-      const cached = localStorage.getItem('sp_cached_banners');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
-          const updated = parsed.filter(b => b.id !== id);
-          localStorage.setItem('sp_cached_banners', JSON.stringify(updated));
-        }
-      }
-    } catch (_) {}
+    const { error } = await supabase.from('banners').delete().eq('id', id);
+    if (error) {
+      console.error('Supabase deleteBanner error:', error);
+      return false;
+    }
+    notifyUpdate('sp_banners_updated');
+    return true;
+  } catch (e) {
+    console.error('Supabase deleteBanner exception:', e);
+    return false;
   }
-  notifyUpdate('sp_banners_updated');
-
-  return true;
 }
 
 // ==========================================
@@ -879,22 +862,10 @@ export async function getOrders(): Promise<Order[]> {
       .order('created_at', { ascending: false });
 
     if (!error && Array.isArray(data)) {
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('sp_cached_orders', JSON.stringify(data));
-      }
       return data as Order[];
     }
   } catch (e) {}
 
-  if (typeof window !== 'undefined') {
-    const cached = localStorage.getItem('sp_cached_orders');
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) return parsed;
-      } catch (_) {}
-    }
-  }
   return [];
 }
 
@@ -909,8 +880,7 @@ export async function getOrderByNumber(orderNumber: string): Promise<Order | nul
     if (!error && data) return data as Order;
   } catch (e) {}
 
-  const orders = await getOrders();
-  return orders.find(o => o.order_number.toUpperCase() === clean) || null;
+  return null;
 }
 
 export async function createOrder(order: Omit<Order, 'id' | 'order_number' | 'created_at'>): Promise<{ data: Order; error: any }> {
@@ -925,14 +895,6 @@ export async function createOrder(order: Omit<Order, 'id' | 'order_number' | 'cr
     created_at: new Date().toISOString()
   };
 
-  // 1. Optimistic Local Persistence
-  if (typeof window !== 'undefined') {
-    const existing = await getOrders();
-    localStorage.setItem('sp_cached_orders', JSON.stringify([fullOrder, ...existing]));
-  }
-  notifyUpdate('sp_orders_updated');
-
-  // 2. Supabase Sync
   try {
     const { data, error } = await supabase
       .from('orders')
@@ -941,6 +903,7 @@ export async function createOrder(order: Omit<Order, 'id' | 'order_number' | 'cr
       .single();
 
     if (!error && data) {
+      notifyUpdate('sp_orders_updated');
       return { data: data as Order, error: null };
     } else if (error) {
       console.error('Supabase createOrder error:', error);
@@ -962,14 +925,6 @@ export async function updateOrder(order: Partial<Order> & { id: string }): Promi
     ...order
   };
 
-  // 1. Optimistic Local Persistence
-  const updatedList = orders.map(o => (o.id === order.id || o.order_number === order.id || (order.order_number && o.order_number === order.order_number)) ? updatedOrder : o);
-  if (typeof window !== 'undefined') {
-    localStorage.setItem('sp_cached_orders', JSON.stringify(updatedList));
-  }
-  notifyUpdate('sp_orders_updated');
-
-  // 2. Supabase Sync
   try {
     const { data, error } = await supabase
       .from('orders')
@@ -978,6 +933,7 @@ export async function updateOrder(order: Partial<Order> & { id: string }): Promi
       .single();
 
     if (!error && data) {
+      notifyUpdate('sp_orders_updated');
       return { data: data as Order, error: null };
     } else if (error) {
       console.error('Supabase updateOrder error:', error);
@@ -996,61 +952,32 @@ export async function updateOrderStatus(id: string, status: Order['order_status'
   if (paymentStatus) payload.payment_status = paymentStatus;
 
   try {
-    await supabase.from('orders').update(payload).eq('id', id);
-  } catch (e) {}
-  try {
-    await supabase.from('orders').update(payload).eq('order_number', id);
-  } catch (e) {}
-
-  if (typeof window !== 'undefined') {
-    try {
-      const cached = localStorage.getItem('sp_cached_orders');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
-          const updated = parsed.map((o: any) => {
-            if (o.id === id || o.order_number === id) {
-              return {
-                ...o,
-                order_status: status,
-                payment_status: paymentStatus || o.payment_status
-              };
-            }
-            return o;
-          });
-          localStorage.setItem('sp_cached_orders', JSON.stringify(updated));
-        }
-      }
-    } catch (_) {}
+    const { error } = await supabase.from('orders').update(payload).or(`id.eq.${id},order_number.eq.${id}`);
+    if (error) {
+      console.error('Supabase updateOrderStatus error:', error);
+      return false;
+    }
+    notifyUpdate('sp_orders_updated');
+    return true;
+  } catch (e) {
+    console.error('Supabase updateOrderStatus exception:', e);
+    return false;
   }
-  notifyUpdate('sp_orders_updated');
-
-  return true;
 }
 
 export async function deleteOrder(id: string): Promise<boolean> {
   try {
-    await supabase.from('orders').delete().eq('id', id);
-  } catch (e) {}
-  try {
-    await supabase.from('orders').delete().eq('order_number', id);
-  } catch (e) {}
-
-  if (typeof window !== 'undefined') {
-    try {
-      const cached = localStorage.getItem('sp_cached_orders');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
-          const updated = parsed.filter((o: any) => o.id !== id && o.order_number !== id);
-          localStorage.setItem('sp_cached_orders', JSON.stringify(updated));
-        }
-      }
-    } catch (_) {}
+    const { error } = await supabase.from('orders').delete().or(`id.eq.${id},order_number.eq.${id}`);
+    if (error) {
+      console.error('Supabase deleteOrder error:', error);
+      return false;
+    }
+    notifyUpdate('sp_orders_updated');
+    return true;
+  } catch (e) {
+    console.error('Supabase deleteOrder exception:', e);
+    return false;
   }
-  notifyUpdate('sp_orders_updated');
-
-  return true;
 }
 
 // ==========================================
@@ -1063,82 +990,59 @@ export async function getCoupons(): Promise<Coupon[]> {
       .select(COUPON_FIELDS)
       .order('created_at', { ascending: false });
 
-    if (!error && Array.isArray(data) && data.length > 0) {
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('sp_cached_coupons', JSON.stringify(data));
-      }
+    if (!error && Array.isArray(data)) {
       return data as Coupon[];
     }
   } catch (e) {}
 
-  if (typeof window !== 'undefined') {
-    const cached = localStorage.getItem('sp_cached_coupons');
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      } catch (_) {}
-    }
-  }
-
   return DEFAULT_COUPONS;
 }
 
-export async function saveCoupon(coupon: Partial<Coupon>): Promise<Coupon> {
+export async function saveCoupon(coupon: Partial<Coupon>): Promise<{ data: Coupon; error: any }> {
   const list = await getCoupons();
-  const id = coupon.id || `CPN-${Date.now()}`;
   const code = (coupon.code || 'COUPON').trim().toUpperCase();
+  // Reuse existing coupon ID if same code is submitted without ID
+  const existingByCode = list.find(c => c.code === code);
+  const id = coupon.id || existingByCode?.id || `CPN-${Date.now()}`;
 
   const item: Coupon = {
     id,
     code,
     discount_type: coupon.discount_type || 'fixed',
-    discount_value: coupon.discount_value || 100,
-    min_spend: coupon.min_spend || 1000,
+    discount_value: Math.max(0, Number(coupon.discount_value) || 0),
+    min_spend: Math.max(0, Number(coupon.min_spend) || 0),
     free_shipping: coupon.free_shipping ?? false,
     is_active: coupon.is_active ?? true,
-    created_at: coupon.created_at || new Date().toISOString()
+    created_at: coupon.created_at || existingByCode?.created_at || new Date().toISOString()
   };
 
-  const idx = list.findIndex(c => c.id === id || c.code === code);
-  const updated = idx >= 0 ? list.map(c => (c.id === id || c.code === code) ? item : c) : [item, ...list];
-
-  if (typeof window !== 'undefined') {
-    localStorage.setItem('sp_cached_coupons', JSON.stringify(updated));
-  }
-  notifyUpdate('sp_coupons_updated');
-
   try {
-    const { error } = await supabase.from('coupons').upsert(item);
-    if (error) console.error('Supabase saveCoupon error:', error);
-  } catch (e) {}
-
-  return item;
+    const { data, error } = await supabase.from('coupons').upsert(item).select(COUPON_FIELDS).single();
+    if (error) {
+      console.error('Supabase saveCoupon error:', error);
+      return { data: item, error };
+    }
+    notifyUpdate('sp_coupons_updated');
+    return { data: (data as Coupon) || item, error: null };
+  } catch (e: any) {
+    console.error('Supabase saveCoupon exception:', e);
+    return { data: item, error: e };
+  }
 }
 
 export async function deleteCoupon(id: string): Promise<boolean> {
   try {
-    await supabase.from('coupons').delete().eq('id', id);
-  } catch (e) {}
-  try {
-    await supabase.from('coupons').delete().eq('code', id);
-  } catch (e) {}
-
-  if (typeof window !== 'undefined') {
-    try {
-      const cached = localStorage.getItem('sp_cached_coupons');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
-          const updated = parsed.filter((c: any) => c.id !== id && c.code !== id);
-          localStorage.setItem('sp_cached_coupons', JSON.stringify(updated));
-        }
-      }
-    } catch (_) {}
+    const { error } = await supabase.from('coupons').delete().or(`id.eq.${id},code.eq.${id}`);
+    if (error) {
+      console.error('Supabase deleteCoupon error:', error);
+      return false;
+    }
+    notifyUpdate('sp_coupons_updated');
+    return true;
+  } catch (e) {
+    console.error('Supabase deleteCoupon exception:', e);
+    return false;
   }
-  notifyUpdate('sp_coupons_updated');
-
-  return true;
 }
 
 export async function validateCoupon(code: string, subtotal: number): Promise<{
@@ -1193,22 +1097,10 @@ export async function getSiteSettings(): Promise<SiteSettings> {
       .single();
 
     if (!error && data) {
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('sp_cached_settings', JSON.stringify(data));
-      }
       return data as SiteSettings;
     }
   } catch (e) {}
 
-  if (typeof window !== 'undefined') {
-    const cached = localStorage.getItem('sp_cached_settings');
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        if (parsed && parsed.store_name) return parsed;
-      } catch (_) {}
-    }
-  }
   return DEFAULT_SITE_SETTINGS;
 }
 
@@ -1241,34 +1133,29 @@ export async function saveSiteSettings(settings: Partial<SiteSettings>): Promise
     }
 
     const saved = (data as SiteSettings) || payload;
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('sp_cached_settings', JSON.stringify(saved));
-    }
     notifyUpdate('sp_settings_updated');
     return { data: saved, error: null };
   } catch (e: any) {
     console.error('Supabase saveSiteSettings exception:', e);
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('sp_cached_settings', JSON.stringify(payload));
-    }
-    notifyUpdate('sp_settings_updated');
     return { data: payload, error: e };
   }
 }
 
 // ==========================================
-// 9. CLIENT-SIDE WEBP MEDIA UPLOAD
+// 9. CLIENT-SIDE WEBP MEDIA UPLOAD TO SUPABASE STORAGE
 // ==========================================
 export async function uploadMedia(file: File, folder: string = 'uploads'): Promise<string> {
-  return new Promise<string>((resolve) => {
+  return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = async (e) => {
+    reader.onerror = () => reject(new Error('Failed to read selected image file'));
+    reader.onload = (e) => {
       const img = new Image();
-      img.onload = async () => {
+      img.onerror = () => reject(new Error('Unsupported or corrupted image format'));
+      img.onload = () => {
         const canvas = document.createElement('canvas');
         let width = img.width;
         let height = img.height;
-        const maxDim = 1200;
+        const maxDim = folder === 'banners' ? 1600 : 1000;
 
         if (width > maxDim || height > maxDim) {
           if (width > height) {
@@ -1290,11 +1177,11 @@ export async function uploadMedia(file: File, folder: string = 'uploads'): Promi
         canvas.toBlob(
           async (blob) => {
             if (!blob) {
-              resolve(e.target?.result as string || '');
+              reject(new Error('Image compression failed'));
               return;
             }
 
-            const fileName = `${folder}/${Date.now()}_${Math.random().toString(36).substring(7)}.webp`;
+            const fileName = `${folder}/${Date.now()}_${Math.random().toString(36).substring(2, 8)}.webp`;
 
             try {
               const { error } = await supabase.storage
@@ -1315,14 +1202,16 @@ export async function uploadMedia(file: File, folder: string = 'uploads'): Promi
                   return;
                 }
               }
-            } catch (err) {}
 
-            // Fallback to high-quality compressed WebP data URL
-            const webpDataUrl = canvas.toDataURL('image/webp', 0.82);
-            resolve(webpDataUrl);
+              console.error('Supabase Storage upload error:', error);
+              reject(new Error(error?.message || 'Storage upload failed'));
+            } catch (err: any) {
+              console.error('Supabase Storage upload exception:', err);
+              reject(new Error(err?.message || 'Storage upload exception'));
+            }
           },
           'image/webp',
-          0.82
+          0.8
         );
       };
       img.src = e.target?.result as string;
