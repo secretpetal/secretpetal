@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { Search, Package, Clock, Truck, CheckCircle2, XCircle, ArrowRight, Phone } from 'lucide-react';
-import { getOrders } from '@/lib/db';
+import { getOrderByNumber } from '@/lib/db';
 import { Order } from '@/lib/types';
 
 export default function TrackOrderPage() {
@@ -20,13 +20,13 @@ export default function TrackOrderPage() {
     setLoading(true);
     setHasSearched(true);
     try {
-      const allOrders = await getOrders();
-      const match = allOrders.find(
-        (o) =>
-          o.order_number.toLowerCase().trim() === orderNumber.toLowerCase().trim() &&
-          (!phone.trim() || o.phone.includes(phone.trim()))
-      );
-      setOrder(match || null);
+      const found = await getOrderByNumber(orderNumber);
+      const phoneFilter = phone.trim();
+      const match =
+        found && (!phoneFilter || found.phone.includes(phoneFilter))
+          ? found
+          : null;
+      setOrder(match);
     } catch (err) {
       console.error(err);
     } finally {

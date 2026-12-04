@@ -186,13 +186,13 @@ export default function AdminPage() {
     if (!silent) setIsSyncing(true);
     try {
       const [prods, cats, subs, bans, ords, sttngs, cpns] = await Promise.all([
-        getProducts({ includeInactive: true }),
-        getCategories(),
-        getSubcategories(),
-        getBanners({ includeInactive: true }),
+        getProducts({ includeInactive: true, forceRefresh: true }),
+        getCategories({ forceRefresh: true }),
+        getSubcategories(undefined, { forceRefresh: true }),
+        getBanners({ includeInactive: true, forceRefresh: true }),
         getOrders(),
-        getSiteSettings(),
-        getCoupons(),
+        getSiteSettings({ forceRefresh: true }),
+        getCoupons({ forceRefresh: true }),
       ]);
       setProducts(prods);
       setCategories(cats);
@@ -225,10 +225,12 @@ export default function AdminPage() {
       events.forEach((ev) => window.addEventListener(ev, handleStoreUpdate));
       const broadcastUnsubs = events.map((ev) => subscribeToBroadcastUpdate(ev, handleStoreUpdate));
 
-      // 30-Second Silent Auto-Sync
+      // 5-Minute Silent Auto-Sync (only while tab is visible to minimize Supabase Egress)
       const interval = setInterval(() => {
-        loadAllData(true);
-      }, 30000);
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          loadAllData(true);
+        }
+      }, 300000);
 
       return () => {
         events.forEach((ev) => window.removeEventListener(ev, handleStoreUpdate));

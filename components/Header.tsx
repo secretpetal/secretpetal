@@ -25,7 +25,6 @@ import {
   getCategories,
   getSubcategories,
   getSiteSettings,
-  subscribeToStoreChanges,
   subscribeToBroadcastUpdate
 } from '@/lib/db';
 import BraSizeCalculatorModal from './BraSizeCalculatorModal';
@@ -56,7 +55,6 @@ export default function Header({ onMobileMenuToggle }: HeaderProps) {
   const megaHoverAtRef = useRef<number>(0);
 
   useEffect(() => {
-    getProducts().then(setAllProducts);
     const loadCategories = () => {
       getCategories().then(setCategories);
       getSubcategories().then(setSubcategories);
@@ -68,19 +66,18 @@ export default function Header({ onMobileMenuToggle }: HeaderProps) {
     };
     loadSettings();
 
-    const unsubSettings = subscribeToStoreChanges('site_settings', loadSettings);
-    const unsubCategories = subscribeToStoreChanges('categories', loadCategories);
-    const unsubSubcategories = subscribeToStoreChanges('subcategories', loadCategories);
-    const unsubBroadcastCats = subscribeToBroadcastUpdate('sp_categories_updated', loadCategories);
-    const unsubBroadcastSettings = subscribeToBroadcastUpdate('sp_settings_updated', loadSettings);
+    const unsubBroadcastCats = subscribeToBroadcastUpdate('sp_categories_updated', () => {
+      getCategories({ forceRefresh: true }).then(setCategories);
+      getSubcategories(undefined, { forceRefresh: true }).then(setSubcategories);
+    });
+    const unsubBroadcastSettings = subscribeToBroadcastUpdate('sp_settings_updated', () => {
+      getSiteSettings({ forceRefresh: true }).then(setSettings);
+    });
 
     if (typeof window !== 'undefined') {
       window.addEventListener('sp_categories_updated', loadCategories);
       window.addEventListener('sp_settings_updated', loadSettings);
       return () => {
-        unsubSettings();
-        unsubCategories();
-        unsubSubcategories();
         unsubBroadcastCats();
         unsubBroadcastSettings();
         window.removeEventListener('sp_categories_updated', loadCategories);
@@ -89,13 +86,17 @@ export default function Header({ onMobileMenuToggle }: HeaderProps) {
     }
 
     return () => {
-      unsubSettings();
-      unsubCategories();
-      unsubSubcategories();
       unsubBroadcastCats();
       unsubBroadcastSettings();
     };
   }, []);
+
+  // Load products lazily only when the search box is opened (shares single-flight memory cache)
+  useEffect(() => {
+    if (isSearchOpen && allProducts.length === 0) {
+      getProducts().then(setAllProducts);
+    }
+  }, [isSearchOpen, allProducts.length]);
 
   const headerCategories = categories.filter((c) => c.show_in_header !== false);
   const visibleInlineCategories = headerCategories.slice(0, 6);

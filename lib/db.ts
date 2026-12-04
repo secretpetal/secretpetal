@@ -44,6 +44,7 @@ if (typeof window !== 'undefined') {
 }
 
 export function notifyUpdate(eventName: string) {
+  invalidateCacheByEvent(eventName);
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(eventName));
     try {
@@ -58,11 +59,90 @@ export function subscribeToBroadcastUpdate(eventName: string, callback: () => vo
   if (!ch) return () => {};
   const handler = (ev: MessageEvent) => {
     if (ev.data?.type === eventName) {
+      invalidateCacheByEvent(eventName);
       callback();
     }
   };
   ch.addEventListener('message', handler);
   return () => ch.removeEventListener('message', handler);
+}
+
+// ==========================================
+// 1B. IN-MEMORY SINGLE-FLIGHT DEDUP + SHORT TTL CACHE (ZERO LOCALSTORAGE)
+// ==========================================
+const CACHE_TTL_MS = 60_000; // 60s storefront catalog cache
+const QUERY_TIMEOUT_MS = 6_000; // 6s fast timeout to prevent stuck skeletons
+
+interface CacheEntry<T> {
+  data: T;
+  ts: number;
+}
+
+const memoryCache = new Map<string, CacheEntry<any>>();
+const inFlight = new Map<string, Promise<any>>();
+
+function invalidateCache(prefixes: string[]) {
+  Array.from(memoryCache.keys()).forEach((key) => {
+    if (prefixes.some((p) => key.startsWith(p))) {
+      memoryCache.delete(key);
+    }
+  });
+}
+
+function invalidateCacheByEvent(eventName: string) {
+  if (eventName === 'sp_products_updated') invalidateCache(['products']);
+  else if (eventName === 'sp_categories_updated') invalidateCache(['categories', 'subcategories']);
+  else if (eventName === 'sp_banners_updated') invalidateCache(['banners']);
+  else if (eventName === 'sp_coupons_updated') invalidateCache(['coupons']);
+  else if (eventName === 'sp_settings_updated') invalidateCache(['site_settings']);
+}
+
+async function withTimeout<T>(promise: PromiseLike<T>, ms: number = QUERY_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Supabase query timed out after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function cachedFetch<T>(
+  cacheKey: string,
+  fetcher: () => Promise<{ data: T | null; error: any }>,
+  fallbackValue: T,
+  forceRefresh: boolean = false
+): Promise<T> {
+  const existing = memoryCache.get(cacheKey) as CacheEntry<T> | undefined;
+  if (!forceRefresh && existing && Date.now() - existing.ts < CACHE_TTL_MS) {
+    return existing.data;
+  }
+
+  if (!forceRefresh && inFlight.has(cacheKey)) {
+    return inFlight.get(cacheKey) as Promise<T>;
+  }
+
+  const reqPromise = (async () => {
+    try {
+      const { data, error } = await withTimeout(fetcher());
+      if (!error && data !== null && data !== undefined) {
+        memoryCache.set(cacheKey, { data, ts: Date.now() });
+        return data;
+      }
+    } catch (_) {}
+
+    // Fallback to stale in-memory data if available, otherwise static seed defaults
+    return existing ? existing.data : fallbackValue;
+  })().finally(() => {
+    inFlight.delete(cacheKey);
+  });
+
+  inFlight.set(cacheKey, reqPromise);
+  return reqPromise;
 }
 
 // Subscribe to Supabase Realtime Postgres Changes
@@ -472,41 +552,40 @@ export async function getProducts(options?: {
   isFeatured?: boolean;
   isFlashDeal?: boolean;
   includeInactive?: boolean;
+  forceRefresh?: boolean;
   limit?: number;
   offset?: number;
   search?: string;
 }): Promise<Product[]> {
-  let fullList: Product[] = [];
+  const includeInactive = Boolean(options?.includeInactive);
+  const cacheKey = includeInactive ? 'products:all' : 'products:active';
 
-  try {
-    let query = supabase
-      .from('products')
-      .select(PRODUCT_FIELDS)
-      .order('created_at', { ascending: false });
+  const rawList = await cachedFetch<Product[]>(
+    cacheKey,
+    async () => {
+      let query = supabase
+        .from('products')
+        .select(PRODUCT_FIELDS)
+        .order('created_at', { ascending: false });
 
-    if (!options?.includeInactive) {
-      query = query.eq('is_active', true);
-    }
+      if (!includeInactive) {
+        query = query.eq('is_active', true);
+      }
 
-    const { data, error } = await query;
+      const { data, error } = await query;
+      return { data: !error && Array.isArray(data) ? (data as Product[]) : null, error };
+    },
+    DEFAULT_PRODUCTS,
+    Boolean(options?.forceRefresh)
+  );
 
-    if (!error && Array.isArray(data)) {
-      fullList = data as Product[];
-    } else {
-      fullList = DEFAULT_PRODUCTS;
-    }
-  } catch (e) {
-    fullList = DEFAULT_PRODUCTS;
-  }
-
-  // Ensure newest first
-  fullList.sort((a, b) => {
+  const fullList = [...rawList].sort((a, b) => {
     const dateA = a.created_at ? new Date(a.created_at).getTime() : 0;
     const dateB = b.created_at ? new Date(b.created_at).getTime() : 0;
     return dateB - dateA;
   });
 
-  let filtered = [...fullList];
+  let filtered = fullList;
 
   if (options?.categoryId) {
     filtered = filtered.filter(p => p.category_id === options.categoryId);
@@ -539,12 +618,22 @@ export async function getProducts(options?: {
 
 export async function getProductBySlug(slug: string): Promise<Product | null> {
   const cleanSlug = slug.trim().toLowerCase();
+
+  // Check active in-memory cache first for instant 0ms navigation
+  const cachedActive = memoryCache.get('products:active') as CacheEntry<Product[]> | undefined;
+  if (cachedActive && Date.now() - cachedActive.ts < CACHE_TTL_MS) {
+    const found = cachedActive.data.find(p => p.slug.toLowerCase() === cleanSlug);
+    if (found) return found;
+  }
+
   try {
-    const { data, error } = await supabase
-      .from('products')
-      .select(PRODUCT_FIELDS)
-      .eq('slug', cleanSlug)
-      .single();
+    const { data, error } = await withTimeout(
+      supabase
+        .from('products')
+        .select(PRODUCT_FIELDS)
+        .eq('slug', cleanSlug)
+        .single()
+    );
     if (!error && data) return data as Product;
   } catch (e) {}
 
@@ -649,19 +738,19 @@ export async function deleteProduct(id: string): Promise<boolean> {
 // ==========================================
 // 4. CATEGORIES & SUBCATEGORIES CRUD
 // ==========================================
-export async function getCategories(): Promise<Category[]> {
-  try {
-    const { data, error } = await supabase
-      .from('categories')
-      .select(CATEGORY_FIELDS)
-      .order('display_order', { ascending: true });
-
-    if (!error && Array.isArray(data)) {
-      return data as Category[];
-    }
-  } catch (e) {}
-
-  return DEFAULT_CATEGORIES;
+export async function getCategories(options?: { forceRefresh?: boolean }): Promise<Category[]> {
+  return cachedFetch<Category[]>(
+    'categories',
+    async () => {
+      const { data, error } = await supabase
+        .from('categories')
+        .select(CATEGORY_FIELDS)
+        .order('display_order', { ascending: true });
+      return { data: !error && Array.isArray(data) ? (data as Category[]) : null, error };
+    },
+    DEFAULT_CATEGORIES,
+    Boolean(options?.forceRefresh)
+  );
 }
 
 export async function saveCategory(category: Partial<Category>): Promise<{ data: Category; error: any }> {
@@ -716,22 +805,22 @@ export async function deleteCategory(id: string): Promise<boolean> {
   }
 }
 
-export async function getSubcategories(categoryId?: string): Promise<Subcategory[]> {
-  try {
-    let q = supabase
-      .from('subcategories')
-      .select(SUBCATEGORY_FIELDS)
-      .order('display_order', { ascending: true });
-    if (categoryId) q = q.eq('category_id', categoryId);
+export async function getSubcategories(categoryId?: string, options?: { forceRefresh?: boolean }): Promise<Subcategory[]> {
+  const all = await cachedFetch<Subcategory[]>(
+    'subcategories:all',
+    async () => {
+      const { data, error } = await supabase
+        .from('subcategories')
+        .select(SUBCATEGORY_FIELDS)
+        .order('display_order', { ascending: true });
+      return { data: !error && Array.isArray(data) ? (data as Subcategory[]) : null, error };
+    },
+    DEFAULT_SUBCATEGORIES,
+    Boolean(options?.forceRefresh)
+  );
 
-    const { data, error } = await q;
-    if (!error && Array.isArray(data)) {
-      return data as Subcategory[];
-    }
-  } catch (e) {}
-
-  if (categoryId) return DEFAULT_SUBCATEGORIES.filter(s => s.category_id === categoryId);
-  return DEFAULT_SUBCATEGORIES;
+  if (categoryId) return all.filter(s => s.category_id === categoryId);
+  return all;
 }
 
 export async function saveSubcategory(sub: Partial<Subcategory>): Promise<{ data: Subcategory; error: any }> {
@@ -785,26 +874,29 @@ export async function deleteSubcategory(id: string): Promise<boolean> {
 // ==========================================
 // 5. BANNERS CRUD
 // ==========================================
-export async function getBanners(options?: { includeInactive?: boolean }): Promise<Banner[]> {
-  try {
-    let query = supabase
-      .from('banners')
-      .select(BANNER_FIELDS)
-      .order('display_order', { ascending: true });
+export async function getBanners(options?: { includeInactive?: boolean; forceRefresh?: boolean }): Promise<Banner[]> {
+  const includeInactive = Boolean(options?.includeInactive);
+  const cacheKey = includeInactive ? 'banners:all' : 'banners:active';
+  const fallback = includeInactive ? DEFAULT_BANNERS : DEFAULT_BANNERS.filter(b => b.is_active);
 
-    if (!options?.includeInactive) {
-      query = query.eq('is_active', true);
-    }
+  return cachedFetch<Banner[]>(
+    cacheKey,
+    async () => {
+      let query = supabase
+        .from('banners')
+        .select(BANNER_FIELDS)
+        .order('display_order', { ascending: true });
 
-    const { data, error } = await query;
+      if (!includeInactive) {
+        query = query.eq('is_active', true);
+      }
 
-    if (!error && Array.isArray(data)) {
-      return data as Banner[];
-    }
-  } catch (e) {}
-
-  if (options?.includeInactive) return DEFAULT_BANNERS;
-  return DEFAULT_BANNERS.filter(b => b.is_active);
+      const { data, error } = await query;
+      return { data: !error && Array.isArray(data) ? (data as Banner[]) : null, error };
+    },
+    fallback,
+    Boolean(options?.forceRefresh)
+  );
 }
 
 export async function saveBanner(banner: Partial<Banner>): Promise<{ data: Banner; error: any }> {
@@ -856,10 +948,12 @@ export async function deleteBanner(id: string): Promise<boolean> {
 // ==========================================
 export async function getOrders(): Promise<Order[]> {
   try {
-    const { data, error } = await supabase
-      .from('orders')
-      .select(ORDER_FIELDS)
-      .order('created_at', { ascending: false });
+    const { data, error } = await withTimeout(
+      supabase
+        .from('orders')
+        .select(ORDER_FIELDS)
+        .order('created_at', { ascending: false })
+    );
 
     if (!error && Array.isArray(data)) {
       return data as Order[];
@@ -872,11 +966,13 @@ export async function getOrders(): Promise<Order[]> {
 export async function getOrderByNumber(orderNumber: string): Promise<Order | null> {
   const clean = orderNumber.trim().toUpperCase();
   try {
-    const { data, error } = await supabase
-      .from('orders')
-      .select(ORDER_FIELDS)
-      .eq('order_number', clean)
-      .single();
+    const { data, error } = await withTimeout(
+      supabase
+        .from('orders')
+        .select(ORDER_FIELDS)
+        .eq('order_number', clean)
+        .single()
+    );
     if (!error && data) return data as Order;
   } catch (e) {}
 
@@ -983,19 +1079,19 @@ export async function deleteOrder(id: string): Promise<boolean> {
 // ==========================================
 // 7. COUPONS CRUD & VALIDATION
 // ==========================================
-export async function getCoupons(): Promise<Coupon[]> {
-  try {
-    const { data, error } = await supabase
-      .from('coupons')
-      .select(COUPON_FIELDS)
-      .order('created_at', { ascending: false });
-
-    if (!error && Array.isArray(data)) {
-      return data as Coupon[];
-    }
-  } catch (e) {}
-
-  return DEFAULT_COUPONS;
+export async function getCoupons(options?: { forceRefresh?: boolean }): Promise<Coupon[]> {
+  return cachedFetch<Coupon[]>(
+    'coupons',
+    async () => {
+      const { data, error } = await supabase
+        .from('coupons')
+        .select(COUPON_FIELDS)
+        .order('created_at', { ascending: false });
+      return { data: !error && Array.isArray(data) ? (data as Coupon[]) : null, error };
+    },
+    DEFAULT_COUPONS,
+    Boolean(options?.forceRefresh)
+  );
 }
 
 export async function saveCoupon(coupon: Partial<Coupon>): Promise<{ data: Coupon; error: any }> {
@@ -1088,20 +1184,20 @@ export async function validateCoupon(code: string, subtotal: number): Promise<{
 // ==========================================
 // 8. SITE SETTINGS CRUD
 // ==========================================
-export async function getSiteSettings(): Promise<SiteSettings> {
-  try {
-    const { data, error } = await supabase
-      .from('site_settings')
-      .select(SETTINGS_FIELDS)
-      .eq('id', 'current')
-      .single();
-
-    if (!error && data) {
-      return data as SiteSettings;
-    }
-  } catch (e) {}
-
-  return DEFAULT_SITE_SETTINGS;
+export async function getSiteSettings(options?: { forceRefresh?: boolean }): Promise<SiteSettings> {
+  return cachedFetch<SiteSettings>(
+    'site_settings',
+    async () => {
+      const { data, error } = await supabase
+        .from('site_settings')
+        .select(SETTINGS_FIELDS)
+        .eq('id', 'current')
+        .single();
+      return { data: !error && data ? (data as SiteSettings) : null, error };
+    },
+    DEFAULT_SITE_SETTINGS,
+    Boolean(options?.forceRefresh)
+  );
 }
 
 export async function saveSiteSettings(settings: Partial<SiteSettings>): Promise<{ data: SiteSettings; error: any }> {
